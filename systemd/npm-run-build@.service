@@ -1,0 +1,17 @@
+# npm-run-build — one deploy run for a site. %i is the site name, so
+# "npm-run-build@my-app.service" reads /etc/npm-run-build/my-app.env.
+# Started every 2 minutes by npm-run-build@my-app.timer. The script switches
+# to the site's RUN_AS user itself before it touches git or builds.
+[Unit]
+Description=npm-run-build deploy of %i
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/npm-run-build/%i.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/npm-run-build deploy %i
+TimeoutStartSec=30min
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

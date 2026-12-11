@@ -1,0 +1,648 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  npm-run-build — Git-triggered builds and atomic deploys for static
+#  front-end apps (React, Angular, Vue, Svelte, ...) on your own Linux server.
+#
+#  It works like a hosted "connect your repository" build service, but
+#  pull-based: a systemd timer runs "npm-run-build deploy SITE" every few
+#  minutes. Nothing has to connect into the server, and no server keys are
+#  stored at the Git host.
+#
+#  Each deploy:
+#    1. git fetch; pick the target (tip of a branch, or the newest tag)
+#    2. skip if it is already live, or if nothing under WATCH_PATHS changed
+#    3. install packages (only when the lock file changed) and build
+#    4. copy the output to WEB_ROOT/releases/<id>, switch WEB_ROOT/current
+#       to it in one step (the web server serves WEB_ROOT/current)
+#    5. optional smoke check; on failure switch back to the previous release
+#  A failed build never touches the live site.
+#
+#  Usage:  npm-run-build <command> [site] [args]      (see "npm-run-build help")
+#  Docs:   README.md in https://github.com/Tariquaf/npm-run-build
+# =============================================================================
+set -Eeuo pipefail
+umask 022
+
+NRB_VERSION="1.0.0"
+CONFIG_DIR="${NRB_CONFIG_DIR:-/etc/npm-run-build}"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+SHARE_DIRS=("$(dirname "$SELF")/../share/npm-run-build" "$(dirname "$SELF")/../examples" /usr/local/share/npm-run-build)
+
+log()  { printf '%s [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${SITE:-npm-run-build}" "$*"; }
+die()  { log "ERROR: $*" >&2; exit 1; }
+warn() { log "WARNING: $*" >&2; }
+
+usage() {
+  cat <<'EOF'
+npm-run-build — Git-triggered builds and atomic deploys for static front-end apps
+
+Usage: npm-run-build <command> [site] [args]
+
+Setup (run with sudo):
+  init SITE [REPO_URL]    create the settings file, folders and a deploy key
+                          for SITE (safe to run again: fixes folder owners)
+
+Deploying:
+  deploy SITE             build and deploy if there is a new version
+                          (what the timer runs every 2 minutes)
+  retry SITE              forget a failed version and deploy again now
+  rebuild SITE            build and deploy the current version again, even
+                          if it is live (e.g. after changing build variables)
+  rollback SITE [ID]      go live with an earlier release at once (default:
+                          the one before the live one) and pause auto deploys
+  pause SITE              stop automatic deploys (the live site stays)
+  resume SITE             start them again; the next run deploys the newest
+
+Looking:
+  status [SITE]           live release, commit, paused/failed state
+  list SITE               releases on disk, newest first (* = live)
+  logs SITE [ID]          build log of the last (or the given) build
+
+  help | version
+EOF
+}
+
+# --------------------------------------------------------------------------- #
+# Settings
+# --------------------------------------------------------------------------- #
+valid_site() {
+  [[ "${1:-}" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] \
+    || die "site name '${1:-}' is not valid (lowercase letters, digits, . _ - ; e.g. my-app)"
+}
+
+load_site() {
+  SITE="$1"
+  valid_site "$SITE"
+  local conf="$CONFIG_DIR/$SITE.env"
+  [ -f "$conf" ] || die "no settings file $conf (create it with: sudo npm-run-build init $SITE)"
+  # shellcheck disable=SC1090
+  . "$conf"
+
+  : "${REPO_URL:=}"
+  TRACK="${TRACK:-main}"
+  TAG_PATTERN="${TAG_PATTERN:-v[0-9]*}"
+  APP_DIR="${APP_DIR:-.}"
+  APP_DIR="${APP_DIR%/}"; [ -n "$APP_DIR" ] || APP_DIR="."
+  WATCH_PATHS="${WATCH_PATHS:-$APP_DIR}"
+  INSTALL_COMMAND="${INSTALL_COMMAND:-}"
+  BUILD_COMMAND="${BUILD_COMMAND:-npm run build}"
+  OUTPUT_DIR="${OUTPUT_DIR:-}"
+  WEB_ROOT="${WEB_ROOT:-/var/www/$SITE}"
+  WEB_ROOT="${WEB_ROOT%/}"
+  RUN_AS="${RUN_AS:-npm-run-build}"
+  KEEP_RELEASES="${KEEP_RELEASES:-5}"
+  KEEP_LOGS="${KEEP_LOGS:-30}"
+  SMOKE_URL="${SMOKE_URL:-}"
+  SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-30}"
+  REQUIRE_INDEX="${REQUIRE_INDEX:-1}"
+  NOTIFY_CMD="${NOTIFY_CMD:-}"
+  BUILD_ENV_FILE="${BUILD_ENV_FILE:-$CONFIG_DIR/$SITE.build.env}"
+  STATE_DIR="${STATE_DIR:-/var/lib/npm-run-build/sites/$SITE}"
+  STATE_DIR="${STATE_DIR%/}"
+  GIT_SSH_KEY="${GIT_SSH_KEY:-}"
+  if [ -z "$GIT_SSH_KEY" ] && [ -f "$STATE_DIR/deploy_key" ]; then
+    GIT_SSH_KEY="$STATE_DIR/deploy_key"
+  fi
+
+  [[ "$KEEP_RELEASES" =~ ^[0-9]+$ ]] && [ "$KEEP_RELEASES" -ge 2 ] || die "KEEP_RELEASES must be 2 or more"
+  [[ "$KEEP_LOGS" =~ ^[0-9]+$ ]] || die "KEEP_LOGS must be a number"
+  [[ "$SMOKE_TIMEOUT" =~ ^[0-9]+$ ]] || die "SMOKE_TIMEOUT must be a number of seconds"
+  case "$WEB_ROOT" in /|/var|/var/www|/home|/usr|/etc|/srv) die "WEB_ROOT=$WEB_ROOT is too broad; use a folder of its own such as /var/www/$SITE";; esac
+  case "$APP_DIR" in /*|..|../*|*/../*|*/..) die "APP_DIR must be a folder inside the repository, e.g. . or apps/web";; esac
+
+  REPO="$STATE_DIR/repo"
+  BUILDS="$STATE_DIR/builds"
+  RELEASES="$WEB_ROOT/releases"
+  CURRENT="$WEB_ROOT/current"
+}
+
+# Commands that change something run as RUN_AS, never as root, so every file
+# they create belongs to that user. Started as root (systemd, sudo): switch.
+become_run_as() {
+  if [ "$(id -u)" -eq 0 ] && [ "$RUN_AS" != "root" ]; then
+    id "$RUN_AS" >/dev/null 2>&1 || die "RUN_AS user '$RUN_AS' does not exist"
+    exec runuser -u "$RUN_AS" -- "$SELF" "$@"
+  fi
+  if [ "$(id -un)" != "$RUN_AS" ]; then
+    die "this must run as '$RUN_AS' (RUN_AS in $CONFIG_DIR/$SITE.env); use sudo, or sudo -u $RUN_AS"
+  fi
+}
+
+take_lock() {
+  mkdir -p "$STATE_DIR" "$BUILDS"
+  exec 9>"$STATE_DIR/lock"
+  if ! flock -n 9; then
+    log "another deploy of $SITE is still running; skipping this run"
+    exit 0
+  fi
+}
+
+git_env() {
+  if [ -n "$GIT_SSH_KEY" ]; then
+    [ -r "$GIT_SSH_KEY" ] || die "cannot read GIT_SSH_KEY=$GIT_SSH_KEY"
+    export GIT_SSH_COMMAND="ssh -i $GIT_SSH_KEY -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$STATE_DIR/known_hosts"
+  else
+    export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+  fi
+  export GIT_TERMINAL_PROMPT=0
+}
+
+# --------------------------------------------------------------------------- #
+# Small helpers
+# --------------------------------------------------------------------------- #
+live_release() {
+  [ -L "$CURRENT" ] || return 0
+  basename "$(readlink "$CURRENT")"
+}
+
+release_commit() { cat "$BUILDS/$1.commit" 2>/dev/null || true; }
+
+releases_newest_first() {
+  [ -d "$RELEASES" ] || return 0
+  find "$RELEASES" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%f\n' | sort -r
+}
+
+# Point WEB_ROOT/current at releases/$1 in one rename (no moment without a site).
+switch_to() {
+  local tmp="$WEB_ROOT/.current.$$"
+  ln -sfn "releases/$1" "$tmp"
+  mv -Tf "$tmp" "$CURRENT"
+}
+
+notify() {   # notify STATUS MESSAGE
+  [ -n "$NOTIFY_CMD" ] || return 0
+  NRB_STATUS="$1" NRB_MESSAGE="$2" NRB_SITE="$SITE" NRB_COMMIT="${TARGET:-}" \
+  NRB_REF="${TARGET_REF:-}" NRB_RELEASE_ID="${ID:-}" NRB_LOG="${LOGFILE:-}" \
+    timeout 30 bash -c "$NOTIFY_CMD" </dev/null >/dev/null 2>&1 9>&- \
+    || warn "NOTIFY_CMD failed (ignored)"
+}
+
+smoke_ok() {
+  [ -n "$SMOKE_URL" ] || return 0
+  local waited=0
+  while :; do
+    if curl -fsS -m 10 -o /dev/null "$SMOKE_URL" 2>/dev/null; then return 0; fi
+    [ "$waited" -ge "$SMOKE_TIMEOUT" ] && return 1
+    sleep 3; waited=$((waited + 3))
+  done
+}
+
+# Lock file and the folder to install in. Looks in APP_DIR first, then in
+# each parent folder up to the repository root (workspaces / monorepos).
+detect_install() {
+  local dir="$REPO/$APP_DIR"
+  dir="$(cd "$dir" && pwd)"
+  while :; do
+    for f in pnpm-lock.yaml yarn.lock package-lock.json npm-shrinkwrap.json bun.lockb bun.lock; do
+      if [ -f "$dir/$f" ]; then INSTALL_DIR="$dir"; LOCKFILE="$dir/$f"; return 0; fi
+    done
+    if [ "$dir" = "$REPO" ] || [ "$dir" = "/" ]; then break; fi
+    dir="$(dirname "$dir")"
+  done
+  INSTALL_DIR="$(cd "$REPO/$APP_DIR" && pwd)"; LOCKFILE=""
+}
+
+default_install_command() {
+  case "$(basename "${LOCKFILE:-none}")" in
+    pnpm-lock.yaml)  echo "pnpm install --frozen-lockfile" ;;
+    yarn.lock)       if [ -f "$INSTALL_DIR/.yarnrc.yml" ]; then echo "yarn install --immutable"; else echo "yarn install --frozen-lockfile"; fi ;;
+    package-lock.json|npm-shrinkwrap.json) echo "npm ci --include=dev --no-audit --no-fund" ;;
+    bun.lockb|bun.lock) echo "bun install --frozen-lockfile" ;;
+    *)               echo "npm install --include=dev --no-audit --no-fund" ;;
+  esac
+}
+
+deps_hash() {
+  {
+    echo "$1"                                   # the install command
+    node -v 2>/dev/null || true
+    [ -n "$LOCKFILE" ] && cat "$LOCKFILE"
+    cat "$INSTALL_DIR/package.json" 2>/dev/null || true
+    [ "$INSTALL_DIR" != "$REPO/$APP_DIR" ] && cat "$REPO/$APP_DIR/package.json" 2>/dev/null || true
+  } | sha256sum | cut -d' ' -f1
+}
+
+# Folder with the built site. OUTPUT_DIR if set; otherwise the first of these
+# that holds an index.html:  Angular: dist/<project>/browser, dist/<project>;
+# then dist (Vite, Vue, Svelte), build (Create React App), out (static export).
+detect_output() {
+  local app="$REPO/$APP_DIR" found=() d
+  if [ -n "$OUTPUT_DIR" ]; then
+    OUT="$app/${OUTPUT_DIR%/}"
+    [ -d "$OUT" ] || die "OUTPUT_DIR '$OUTPUT_DIR' does not exist after the build"
+    return 0
+  fi
+  if [ -f "$app/angular.json" ]; then
+    for d in "$app"/dist/*/browser; do [ -f "$d/index.html" ] && found+=("$d"); done
+    if [ "${#found[@]}" -eq 0 ]; then
+      for d in "$app"/dist/*; do [ -f "$d/index.html" ] && found+=("$d"); done
+    fi
+  fi
+  if [ "${#found[@]}" -eq 0 ]; then
+    for d in dist build out; do
+      if [ -f "$app/$d/index.html" ]; then found+=("$app/$d"); break; fi
+    done
+  fi
+  if [ "${#found[@]}" -eq 1 ]; then OUT="${found[0]}"; return 0; fi
+  if [ "${#found[@]}" -gt 1 ]; then
+    die "more than one output folder (${found[*]#"$app"/}); set OUTPUT_DIR in $CONFIG_DIR/$SITE.env"
+  fi
+  die "no output folder with index.html found (looked in dist/, build/, out/, and dist/*/browser for Angular); set OUTPUT_DIR"
+}
+
+prune() {
+  local live keep=0 r
+  live="$(live_release)"
+  while read -r r; do
+    [ -n "$r" ] || continue
+    keep=$((keep + 1))
+    if [ "$keep" -gt "$KEEP_RELEASES" ] && [ "$r" != "$live" ]; then
+      rm -rf "${RELEASES:?}/$r"
+    fi
+  done < <(releases_newest_first)
+  # build logs: keep the newest KEEP_LOGS; never one of a release still on disk
+  find "$BUILDS" -maxdepth 1 -name '*.log' -printf '%f\n' | sort -r | tail -n +"$((KEEP_LOGS + 1))" \
+    | while read -r f; do
+        r="${f%.log}"
+        [ -d "$RELEASES/$r" ] || rm -f "$BUILDS/$r.log" "$BUILDS/$r.commit"
+      done
+  find "$RELEASES" -mindepth 1 -maxdepth 1 -name '.incoming-*' -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+}
+
+# --------------------------------------------------------------------------- #
+# deploy
+# --------------------------------------------------------------------------- #
+cmd_deploy() {
+  become_run_as deploy "$SITE"
+  take_lock
+  git_env
+  [ -n "$REPO_URL" ] || die "REPO_URL is not set in $CONFIG_DIR/$SITE.env"
+  if [ -e "$CURRENT" ] && [ ! -L "$CURRENT" ]; then
+    die "$CURRENT is a real folder; move it away first (npm-run-build manages it as a link)"
+  fi
+  mkdir -p "$RELEASES" || die "cannot create $RELEASES (run: sudo npm-run-build init $SITE)"
+
+  if [ -f "$STATE_DIR/paused" ]; then
+    log "automatic deploys are paused ($(cat "$STATE_DIR/paused")); run: npm-run-build resume $SITE"
+    return 0
+  fi
+
+  if [ ! -d "$REPO/.git" ]; then
+    log "cloning $REPO_URL"
+    rm -rf "$REPO"
+    git clone --quiet --no-checkout "$REPO_URL" "$REPO" || die "git clone failed (deploy key added at the Git host? see: npm-run-build status $SITE)"
+  fi
+  cd "$REPO"
+  if [ "$(git config --get remote.origin.url)" != "$REPO_URL" ]; then
+    git remote set-url origin "$REPO_URL"
+  fi
+  git fetch --quiet --prune --tags --force origin || die "git fetch failed (network, or deploy key not added at the Git host?)"
+
+  if [ "$TRACK" = "tag" ]; then
+    TARGET_REF="$(git tag -l "$TAG_PATTERN" --sort=-v:refname | head -n1)"
+    if [ -z "$TARGET_REF" ]; then log "no tags matching '$TAG_PATTERN' yet; nothing to deploy"; return 0; fi
+  else
+    TARGET_REF="origin/$TRACK"
+  fi
+  TARGET="$(git rev-parse --verify --quiet "${TARGET_REF}^{commit}")" || die "cannot find $TARGET_REF (is TRACK=$TRACK right?)"
+
+  # Compare with the commit that is LIVE, not with the checkout.
+  local deployed="" live
+  live="$(live_release)"
+  [ -f "$STATE_DIR/deployed" ] && deployed="$(cat "$STATE_DIR/deployed")"
+  if [ -n "$live" ] && [ "$TARGET" = "$deployed" ]; then return 0; fi   # up to date: stay quiet
+
+  if [ -f "$STATE_DIR/failed" ] && [ "$(cat "$STATE_DIR/failed")" = "$TARGET" ]; then
+    return 0                       # already failed; wait for a newer commit (or: retry)
+  fi
+
+  # Nothing that affects the app changed: record it, keep the live release.
+  if [ -n "$live" ] && [ -n "$deployed" ] && git cat-file -e "${deployed}^{commit}" 2>/dev/null; then
+    # shellcheck disable=SC2086
+    if git diff --quiet "$deployed" "$TARGET" -- $WATCH_PATHS; then
+      echo "$TARGET" > "$STATE_DIR/deployed"
+      log "$TARGET_REF (${TARGET:0:7}): no changes under WATCH_PATHS ($WATCH_PATHS); live release $live kept"
+      return 0
+    fi
+  fi
+
+  ID="$(date '+%Y%m%d-%H%M%S')-${TARGET:0:7}"
+  LOGFILE="$BUILDS/$ID.log"
+  echo "$TARGET" > "$BUILDS/$ID.commit"
+  log "new version $TARGET_REF (${TARGET:0:7}); building release $ID (log: $LOGFILE)"
+  : > "$LOGFILE"
+
+  # Not inside "if": set -e must stay active in the build subshell.
+  local rc
+  set +e
+  ( set -Eeuo pipefail; build_release ) 2>&1 | tee -a "$LOGFILE"
+  rc="${PIPESTATUS[0]}"
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    echo "$TARGET" > "$STATE_DIR/failed"
+    rm -rf "$RELEASES/.incoming-$ID"
+    log "build of ${TARGET:0:7} FAILED; the live site was not touched (log: npm-run-build logs $SITE $ID)"
+    log "${TARGET:0:7} is not retried until a newer commit arrives (or: npm-run-build retry $SITE)"
+    notify failed "build failed"
+    exit 1
+  fi
+
+  local previous="$live"
+  mv -T "$RELEASES/.incoming-$ID" "$RELEASES/$ID"
+  switch_to "$ID"
+  log "release $ID is live"
+
+  if ! smoke_ok; then
+    log "smoke check failed: $SMOKE_URL did not answer 2xx/3xx within ${SMOKE_TIMEOUT}s"
+    if [ -n "$previous" ] && [ -d "$RELEASES/$previous" ]; then
+      switch_to "$previous"
+      log "switched back to $previous"
+    else
+      log "no earlier release to switch back to; $ID stays live"
+    fi
+    echo "$TARGET" > "$STATE_DIR/failed"
+    notify failed "smoke check failed"
+    exit 1
+  fi
+
+  echo "$TARGET" > "$STATE_DIR/deployed"
+  rm -f "$STATE_DIR/failed"
+  prune
+  log "deployed $TARGET_REF (${TARGET:0:7}) as $ID"
+  notify success "deployed"
+}
+
+# Runs in a subshell; its output goes to the build log and the journal.
+build_release() {
+  cd "$REPO"
+  echo "==> npm-run-build $NRB_VERSION: $SITE $TARGET_REF ${TARGET}"
+  git -c advice.detachedHead=false checkout --quiet --force --detach "$TARGET"
+  git clean -ffdxq -e node_modules -e .angular/cache
+  git log -1 --format='==> commit: %h %s (%an, %ad)' --date=short
+
+  [ -d "$REPO/$APP_DIR" ] || { echo "APP_DIR '$APP_DIR' does not exist in this commit"; return 1; }
+  [ -f "$REPO/$APP_DIR/package.json" ] || { echo "no package.json in APP_DIR '$APP_DIR'"; return 1; }
+  command -v node >/dev/null || { echo "node not found in PATH ($PATH); set PATH in $CONFIG_DIR/$SITE.env"; return 1; }
+  echo "==> node $(node -v), npm $(npm -v 2>/dev/null || echo '-')"
+
+  detect_install
+  local install_cmd hash
+  install_cmd="${INSTALL_COMMAND:-$(default_install_command)}"
+  hash="$(deps_hash "$install_cmd")"
+  if [ -d "$INSTALL_DIR/node_modules" ] && [ "$(cat "$STATE_DIR/deps_hash" 2>/dev/null)" = "$hash" ]; then
+    echo "==> packages unchanged; skipping install"
+  else
+    rm -f "$STATE_DIR/deps_hash"
+    local where="${INSTALL_DIR#"$REPO"}"; where="${where#/}"
+    echo "==> installing packages in ${where:-.}: $install_cmd"
+    (cd "$INSTALL_DIR" && bash -c "$install_cmd")
+    echo "$hash" > "$STATE_DIR/deps_hash"
+  fi
+
+  echo "==> building in $APP_DIR: $BUILD_COMMAND"
+  (
+    export NRB_SITE="$SITE" NRB_COMMIT="$TARGET" NRB_COMMIT_SHORT="${TARGET:0:7}" \
+           NRB_REF="${TARGET_REF#origin/}" NRB_RELEASE_ID="$ID"
+    NRB_BRANCH="$TRACK"; [ "$TRACK" = "tag" ] && NRB_BRANCH=""
+    export NRB_BRANCH
+    if [ -f "$BUILD_ENV_FILE" ]; then
+      echo "==> build variables from $BUILD_ENV_FILE: $(grep -oE '^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*=' "$BUILD_ENV_FILE" | sed -E 's/^[[:space:]]*(export[[:space:]]+)?//; s/=$//' | tr '\n' ' ')"
+      set -a
+      # shellcheck disable=SC1090
+      . "$BUILD_ENV_FILE"
+      set +a
+    fi
+    cd "$REPO/$APP_DIR"
+    bash -c "$BUILD_COMMAND"
+  )
+
+  detect_output
+  echo "==> output folder: ${OUT#"$REPO"/}"
+  if [ "$REQUIRE_INDEX" = "1" ] && [ ! -f "$OUT/index.html" ]; then
+    echo "no index.html in the output folder (set REQUIRE_INDEX=0 if that is intended)"; return 1
+  fi
+  [ -n "$(ls -A "$OUT")" ] || { echo "the output folder is empty"; return 1; }
+
+  rm -rf "$RELEASES/.incoming-$ID"
+  mkdir -p "$RELEASES/.incoming-$ID"
+  cp -a "$OUT/." "$RELEASES/.incoming-$ID/"
+  chmod -R a+rX "$RELEASES/.incoming-$ID"
+  echo "==> files: $(find "$RELEASES/.incoming-$ID" -type f | wc -l), size: $(du -sh "$RELEASES/.incoming-$ID" | cut -f1)"
+}
+
+# --------------------------------------------------------------------------- #
+# Other commands
+# --------------------------------------------------------------------------- #
+cmd_retry() {
+  become_run_as retry "$SITE"
+  rm -f "$STATE_DIR/failed"
+  log "failed marker cleared"
+  cmd_deploy
+}
+
+cmd_rebuild() {
+  become_run_as rebuild "$SITE"
+  [ ! -f "$STATE_DIR/paused" ] || die "automatic deploys are paused; run: npm-run-build resume $SITE"
+  rm -f "$STATE_DIR/failed" "$STATE_DIR/deployed"
+  log "rebuilding the current version"
+  cmd_deploy
+}
+
+cmd_rollback() {
+  local want="${1:-}"
+  become_run_as rollback "$SITE" ${want:+"$want"}
+  take_lock
+  local live target="" r found=0
+  live="$(live_release)"
+  [ -n "$live" ] || die "no live release yet"
+  if [ -n "$want" ]; then
+    [ -d "$RELEASES/$want" ] || die "no release '$want' (see: npm-run-build list $SITE)"
+    target="$want"
+  else
+    while read -r r; do
+      if [ "$found" = 1 ]; then target="$r"; break; fi
+      [ "$r" = "$live" ] && found=1
+    done < <(releases_newest_first)
+    [ -n "$target" ] || die "no release older than $live on disk"
+  fi
+  [ "$target" != "$live" ] || die "$target is already live"
+  switch_to "$target"
+  # The version rolled away from counts as failed, so "resume" does not
+  # rebuild it; the next deploy happens when a newer commit arrives.
+  local c old
+  old="$(cat "$STATE_DIR/deployed" 2>/dev/null || true)"
+  c="$(release_commit "$target")"
+  if [ -n "$old" ] && [ "$old" != "$c" ]; then echo "$old" > "$STATE_DIR/failed"; fi
+  if [ -n "$c" ]; then echo "$c" > "$STATE_DIR/deployed"; fi
+  echo "rollback to $target on $(date '+%Y-%m-%d %H:%M')" > "$STATE_DIR/paused"
+  log "rolled back: $target is live (was $live). Automatic deploys are PAUSED."
+  log "after pushing a fix: npm-run-build resume $SITE"
+}
+
+cmd_pause() {
+  become_run_as pause "$SITE"
+  mkdir -p "$STATE_DIR"
+  echo "paused by hand on $(date '+%Y-%m-%d %H:%M')" > "$STATE_DIR/paused"
+  log "automatic deploys paused; the live release stays as it is"
+}
+
+cmd_resume() {
+  become_run_as resume "$SITE"
+  rm -f "$STATE_DIR/paused"
+  log "automatic deploys resumed; the next run deploys the newest version that has not failed"
+}
+
+cmd_status_one() {
+  load_site "$1"
+  local live commit deployed
+  live="$(live_release)"
+  commit="$( [ -n "$live" ] && release_commit "$live" || true)"
+  deployed="$(cat "$STATE_DIR/deployed" 2>/dev/null || true)"
+  printf '%s\n' "$SITE"
+  printf '  repository : %s  (%s)\n' "${REPO_URL:-<REPO_URL not set>}" "$( [ "$TRACK" = tag ] && echo "newest tag $TAG_PATTERN" || echo "branch $TRACK")"
+  printf '  live       : %s\n' "${live:-<nothing deployed yet>}"
+  [ -n "$commit" ] && printf '  built from : %s\n' "${commit:0:12}"
+  [ -n "$deployed" ] && [ "$deployed" != "$commit" ] && printf '  up to date : %s (later commits changed nothing under WATCH_PATHS)\n' "${deployed:0:12}"
+  printf '  served from: %s\n' "$CURRENT"
+  [ -f "$STATE_DIR/paused" ] && printf '  PAUSED     : %s (npm-run-build resume %s)\n' "$(cat "$STATE_DIR/paused")" "$SITE"
+  [ -f "$STATE_DIR/failed" ] && printf '  FAILED     : %s (not retried until a newer commit; npm-run-build retry %s)\n' "$(cut -c1-12 "$STATE_DIR/failed")" "$SITE"
+  if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
+    printf '  timer      : %s\n' "$(systemctl is-active "npm-run-build@$SITE.timer" 2>/dev/null || true)"
+  fi
+  if [ -f "$STATE_DIR/deploy_key.pub" ]; then
+    printf '  deploy key : %s\n' "$STATE_DIR/deploy_key.pub"
+  fi
+}
+
+cmd_status() {
+  if [ -n "${1:-}" ]; then cmd_status_one "$1"; return; fi
+  local f any=0
+  for f in "$CONFIG_DIR"/*.env; do
+    [ -f "$f" ] || continue
+    case "$f" in *.build.env) continue;; esac
+    any=1
+    ( cmd_status_one "$(basename "$f" .env)" ) || true
+    echo
+  done
+  [ "$any" = 1 ] || echo "no sites in $CONFIG_DIR (create one with: sudo npm-run-build init SITE)"
+}
+
+cmd_list() {
+  local live r c
+  live="$(live_release)"
+  r="$(releases_newest_first)"
+  [ -n "$r" ] || { echo "no releases for $SITE yet"; return 0; }
+  while read -r r; do
+    c="$(release_commit "$r")"
+    printf '%s %s  %s\n' "$( [ "$r" = "$live" ] && echo '*' || echo ' ')" "$r" "${c:0:12}"
+  done <<< "$(releases_newest_first)"
+}
+
+cmd_logs() {
+  local id="${1:-}" f
+  if [ -n "$id" ]; then
+    f="$BUILDS/$id.log"
+  else
+    f="$(find "$BUILDS" -maxdepth 1 -name '*.log' 2>/dev/null | sort | tail -n1)"
+  fi
+  [ -n "$f" ] && [ -f "$f" ] || die "no build log${id:+ for $id}"
+  cat "$f"
+}
+
+cmd_init() {
+  local site="$1" repo_url="${2:-}"
+  valid_site "$site"
+  [ "$(id -u)" -eq 0 ] || die "init needs root: sudo npm-run-build init $site"
+  SITE="$site"
+  mkdir -p "$CONFIG_DIR"
+  local conf="$CONFIG_DIR/$site.env" tpl="" d
+  for d in "${SHARE_DIRS[@]}"; do
+    if [ -f "$d/site.env.example" ]; then tpl="$d/site.env.example"; break; fi
+  done
+  if [ ! -f "$conf" ]; then
+    [ -n "$tpl" ] || die "template site.env.example not found (run install.sh again)"
+    sed -e "s|@SITE@|$site|g" -e "s|@REPO_URL@|${repo_url:-git@github.com:OWNER/REPOSITORY.git}|g" "$tpl" > "$conf"
+    chmod 644 "$conf"
+    log "created $conf"
+  elif [ -n "$repo_url" ]; then
+    log "$conf exists; not changed (edit REPO_URL there if needed)"
+  fi
+
+  load_site "$site"
+  id "$RUN_AS" >/dev/null 2>&1 || die "RUN_AS user '$RUN_AS' does not exist (install.sh creates npm-run-build; or set RUN_AS in $conf)"
+  local group; group="$(id -gn "$RUN_AS")"
+
+  if [ ! -f "$BUILD_ENV_FILE" ]; then
+    {
+      echo "# Build variables for $site: set in the environment of the build command."
+      echo "# One NAME=value per line. Everything here can end up in the JavaScript"
+      echo "# that browsers download: never put secrets here."
+      echo "#"
+      echo "# VITE_API_URL=https://api.example.com"
+      echo "# REACT_APP_API_URL=https://api.example.com"
+      echo "# NODE_OPTIONS=--max-old-space-size=4096"
+    } > "$BUILD_ENV_FILE"
+    log "created $BUILD_ENV_FILE"
+  fi
+  chown "root:$group" "$BUILD_ENV_FILE"; chmod 640 "$BUILD_ENV_FILE"
+
+  mkdir -p "$STATE_DIR" "$WEB_ROOT/releases"
+  chown -R "$RUN_AS:$group" "$STATE_DIR" "$WEB_ROOT/releases"
+  chown "$RUN_AS:$group" "$WEB_ROOT"
+  if [ -L "$CURRENT" ]; then chown -h "$RUN_AS:$group" "$CURRENT"; fi
+  chmod 755 "$WEB_ROOT" "$WEB_ROOT/releases"
+  chmod 750 "$STATE_DIR"
+
+  if [ ! -f "$STATE_DIR/deploy_key" ]; then
+    runuser -u "$RUN_AS" -- ssh-keygen -q -t ed25519 -N "" -C "npm-run-build $site@$(hostname 2>/dev/null || echo server)" -f "$STATE_DIR/deploy_key"
+    log "created a deploy key for $site"
+  fi
+
+  cat <<EOF
+
+Site '$site' is set up.
+  settings        : $conf
+  build variables : $BUILD_ENV_FILE
+  web server root : $CURRENT   (point nginx's "root" here)
+  runs as         : $RUN_AS
+
+Next:
+  1. Add this key to the repository as a READ-ONLY deploy key
+     (GitHub: Settings -> Deploy keys -> Add deploy key, "Allow write access" off):
+
+$(sed 's/^/     /' "$STATE_DIR/deploy_key.pub")
+
+  2. Edit the settings (REPO_URL, TRACK, APP_DIR, BUILD_COMMAND):
+     sudo nano $conf
+  3. First deploy, watching the output:
+     sudo npm-run-build deploy $site
+  4. Automatic deploys every 2 minutes:
+     sudo systemctl enable --now npm-run-build@$site.timer
+EOF
+}
+
+# --------------------------------------------------------------------------- #
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    help|-h|--help) usage; return 0 ;;
+    version|--version) echo "npm-run-build $NRB_VERSION"; return 0 ;;
+    status) cmd_status "${1:-}"; return 0 ;;
+    init) [ -n "${1:-}" ] || die "usage: npm-run-build init SITE [REPO_URL]"; cmd_init "$@"; return 0 ;;
+  esac
+  [ -n "${1:-}" ] || die "usage: npm-run-build $cmd SITE"
+  load_site "$1"; shift
+  case "$cmd" in
+    deploy)   cmd_deploy ;;
+    retry)    cmd_retry ;;
+    rebuild)  cmd_rebuild ;;
+    rollback) cmd_rollback "${1:-}" ;;
+    pause)    cmd_pause ;;
+    resume)   cmd_resume ;;
+    list)     cmd_list ;;
+    logs)     cmd_logs "${1:-}" ;;
+    *) usage >&2; die "unknown command '$cmd'" ;;
+  esac
+}
+
+main "$@"; exit $?

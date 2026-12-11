@@ -1,0 +1,13 @@
+# Checks the repository of site %i for a new version every 2 minutes.
+#   sudo systemctl enable --now npm-run-build@my-app.timer
+[Unit]
+Description=Check %i for a new version every 2 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=2min
+RandomizedDelaySec=15s
+Unit=npm-run-build@%i.service
+
+[Install]
+WantedBy=timers.target
